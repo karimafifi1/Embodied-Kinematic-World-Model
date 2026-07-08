@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+!micro_world_model_data.csv
+!*.joblib
+!xai_weights.png
