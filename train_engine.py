@@ -1,12 +1,40 @@
+"""
+train_engine.py
+===============
+Senior ML Perception Engineering pipeline (strictly scikit-learn) for the
+Micro World Model project.
+
+It trains two coupled models on `micro_world_model_data.csv`:
+
+1. An **Autoregressive World Model** (PolynomialFeatures + LinearRegression)
+   that predicts the future spatial state (Future_X, Future_Y) of a human
+   agent from its coordinate history — WITHOUT access to explicit velocity.
+2. A **Safety Classifier** (PolynomialFeatures + LogisticRegression) that
+   predicts Imminent_Zone_Violation, an ~4% minority-class event, and is
+   therefore evaluated with imbalance-aware metrics (ROC-AUC / PR-AUC /
+   confusion matrix), not just raw Accuracy.
+
+All artifacts (scaler, both pipelines, and the canonical feature ordering)
+are serialized with joblib for a downstream real-time inference loop.
+"""
+
 import pandas as pd
 import numpy as np
+import matplotlib
+matplotlib.use('Agg')  # Headless backend: safe for servers / CI with no display
 import matplotlib.pyplot as plt
 import joblib
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler, PolynomialFeatures
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.pipeline import Pipeline
-from sklearn.metrics import mean_squared_error, r2_score, accuracy_score, classification_report
+from sklearn.metrics import (
+    mean_squared_error, r2_score, accuracy_score, classification_report,
+    confusion_matrix, roc_auc_score, average_precision_score
+)
+
+# Single source of truth for reproducibility across the split and the solvers.
+RANDOM_STATE = 42
 
 def load_and_preprocess_data(filepath='micro_world_model_data.csv'):
     """
@@ -19,8 +47,12 @@ def load_and_preprocess_data(filepath='micro_world_model_data.csv'):
     # CRITICAL: We explicitly stratify using the 'Imminent_Zone_Violation' column 
     # to prevent multi-target stratification errors that occur if continuous targets
     # like Future_X and Future_Y are included in the stratification criterion.
+    # Stratification also guarantees the ~4% minority class appears in BOTH
+    # splits at the same rate — otherwise a random 20% slice of a rare event
+    # could end up with almost no positives, making test metrics meaningless.
     df_train, df_test = train_test_split(
-        df, test_size=0.2, random_state=42, stratify=df['Imminent_Zone_Violation']
+        df, test_size=0.2, random_state=RANDOM_STATE,
+        stratify=df['Imminent_Zone_Violation']
     )
     
     # CRITICAL: Drop 'V_x' and 'V_y' to force implicit velocity inference.
@@ -79,7 +111,20 @@ def train_world_model(X_train, X_test, y_train, y_test):
     
     print("=== Autoregressive World Model ===")
     print(f"Mean Squared Error (MSE): {mse:.4f}")
-    print(f"R2 Score: {r2:.4f}\n")
+    print(f"R2 Score: {r2:.4f}")
+    
+    # Per-axis diagnostics: aggregated MSE can hide an asymmetric failure on
+    # one coordinate. RMSE = sqrt(MSE) restores the physical unit (cm), so it
+    # is directly comparable to the injected Gaussian noise floor (sigma = 5cm,
+    # i.e. an irreducible MSE of sigma^2 = 25 cm^2 per axis). An RMSE near 5cm
+    # means the model has learned everything learnable about the kinematics.
+    y_test_arr = np.asarray(y_test)
+    for i, axis in enumerate(['Future_X', 'Future_Y']):
+        axis_mse = mean_squared_error(y_test_arr[:, i], y_pred[:, i])
+        axis_r2 = r2_score(y_test_arr[:, i], y_pred[:, i])
+        print(f"  {axis}: MSE = {axis_mse:.4f} | RMSE = {np.sqrt(axis_mse):.4f} cm "
+              f"| R2 = {axis_r2:.4f}")
+    print(f"  (Irreducible noise floor: MSE ≈ 25.0 cm² per axis, RMSE ≈ 5.0 cm)\n")
     
     return pipeline
 
@@ -97,19 +142,45 @@ def train_safety_classifier(X_train, X_test, y_train, y_test):
     # the minority class (likely the violations).
     pipeline = Pipeline([
         ('poly', PolynomialFeatures(degree=2, include_bias=False)),
-        ('clf', LogisticRegression(class_weight='balanced', penalty='l2', max_iter=1000))
+        ('clf', LogisticRegression(class_weight='balanced', penalty='l2',
+                                   max_iter=1000, random_state=RANDOM_STATE))
     ])
     
     pipeline.fit(X_train, y_train)
     y_pred = pipeline.predict(X_test)
+    # Probabilistic scores P(violation | x) are required for threshold-free
+    # metrics (ROC-AUC / PR-AUC) and for a future inference loop that may
+    # want to alarm at a custom risk threshold instead of the default 0.5.
+    y_proba = pipeline.predict_proba(X_test)[:, 1]
     
     acc = accuracy_score(y_test, y_pred)
-    rep = classification_report(y_test, y_pred)
+    rep = classification_report(y_test, y_pred, target_names=['Safe (0)', 'Violation (1)'])
     
     print("=== Safety Classifier ===")
     print(f"Accuracy: {acc:.4f}")
     print("Classification Report:\n")
     print(rep)
+    
+    # WHY extra metrics: with a ~96/4 class split, a degenerate model that
+    # always predicts 'Safe' already scores ~96% Accuracy. Accuracy is
+    # therefore nearly uninformative here.
+    #   - ROC-AUC: P(score(random violation) > score(random safe sample));
+    #     ranking quality independent of the decision threshold.
+    #   - PR-AUC (Average Precision): summarizes the precision/recall
+    #     trade-off and, unlike ROC-AUC, is NOT inflated by the huge number
+    #     of easy true negatives — the honest metric for rare-event detection.
+    #     Its no-skill baseline equals the positive prevalence (~0.04).
+    roc_auc = roc_auc_score(y_test, y_proba)
+    pr_auc = average_precision_score(y_test, y_proba)
+    cm = confusion_matrix(y_test, y_pred)
+    tn, fp, fn, tp = cm.ravel()
+    
+    print(f"ROC-AUC:               {roc_auc:.4f}")
+    print(f"PR-AUC (Avg Precision): {pr_auc:.4f}  (no-skill baseline ≈ {y_test.mean():.4f})")
+    print("Confusion Matrix [rows = truth, cols = prediction]:")
+    print(f"                Pred Safe  Pred Violation")
+    print(f"  True Safe        {tn:5d}       {fp:5d}   <- False Alarms")
+    print(f"  True Violation   {fn:5d}       {tp:5d}   <- Missed Violations (safety-critical!)")
     print("\n")
     
     return pipeline
@@ -160,18 +231,26 @@ def plot_feature_importance(pipeline, feature_names, top_n=15):
     plt.close()
     print("XAI Feature Importance plot saved as 'xai_weights.png'\n")
 
-def save_artifacts(scaler, world_model, safety_model):
+def save_artifacts(scaler, world_model, safety_model, feature_names):
     """
     Step 5: Save Artifacts
     Serialize models to disk for low-latency inference in the deployment loop.
+
+    We also persist the canonical FEATURE ORDERING: the StandardScaler and
+    both pipelines are positional (they operate on raw numpy columns), so an
+    inference loop that assembles its input vector in a different column
+    order would silently produce garbage. Saving the schema makes the
+    artifact bundle self-describing.
     """
     joblib.dump(scaler, 'scaler.joblib')
     joblib.dump(world_model, 'world_model.joblib')
     joblib.dump(safety_model, 'safety_model.joblib')
+    joblib.dump(feature_names, 'feature_names.joblib')
     print("=== Artifacts Saved ===")
     print("- scaler.joblib")
     print("- world_model.joblib")
     print("- safety_model.joblib")
+    print("- feature_names.joblib  (canonical input column order)")
 
 if __name__ == '__main__':
     print("Loading data and generating implicit mathematical boundaries...\n")
@@ -183,4 +262,5 @@ if __name__ == '__main__':
     
     plot_feature_importance(safety_pipeline, feature_names, top_n=15)
     
-    save_artifacts(scaler, world_model=world_pipeline, safety_model=safety_pipeline)
+    save_artifacts(scaler, world_model=world_pipeline,
+                   safety_model=safety_pipeline, feature_names=feature_names)
